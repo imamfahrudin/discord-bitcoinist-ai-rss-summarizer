@@ -11,6 +11,8 @@ from datetime import datetime, timezone, timedelta  # For timestamp management
 import os          # For environment variables and file operations
 import time        # For sleep delays between operations
 from dotenv import load_dotenv  # For loading environment variables from .env file
+import ssl         # For SSL context configuration
+import urllib.request  # For custom URL handling
 
 # Load environment variables from .env file
 load_dotenv()
@@ -109,13 +111,92 @@ def truncate_content(content, max_length=6000):
     # Otherwise, just return the truncated content
     return truncated
 
+def create_ssl_context():
+    """
+    Create a custom SSL context that handles connection issues more gracefully.
+    
+    Returns:
+        SSL context with relaxed verification for problematic connections
+    """
+    # Create an SSL context that doesn't verify certificates (use with caution)
+    # This helps with SSL connection issues but reduces security
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+def fetch_feed_with_ssl_handling(feed_url):
+    """
+    Fetch RSS feed with custom SSL handling to avoid connection errors.
+    
+    Args:
+        feed_url: URL of the RSS feed to fetch
+        
+    Returns:
+        Parsed feed object or None if fetching fails
+    """
+    try:
+        # First attempt with normal SSL
+        print("[LOG] Attempting to fetch feed with standard SSL...")
+        feed = feedparser.parse(feed_url)
+        
+        # Check if the feed was parsed successfully
+        if not feed.bozo:
+            return feed
+            
+        print(f"[WARNING] Standard SSL failed: {feed.bozo_exception}")
+        
+        # Second attempt with custom SSL context
+        print("[LOG] Retrying with custom SSL context...")
+        ssl_context = create_ssl_context()
+        
+        # Create a custom opener with our SSL context
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl_context))
+        urllib.request.install_opener(opener)
+        
+        # Try parsing again with the custom SSL context
+        feed = feedparser.parse(feed_url)
+        
+        if not feed.bozo:
+            print("[LOG] Successfully fetched feed with custom SSL context")
+            return feed
+        else:
+            print(f"[ERROR] Custom SSL also failed: {feed.bozo_exception}")
+            
+        # Third attempt: Use requests to fetch the RSS content, then parse it
+        print("[LOG] Attempting fallback method using requests...")
+        try:
+            response = requests.get(
+                feed_url,
+                headers={'User-Agent': 'Mozilla/5.0 (compatible; RSS-Bot/1.0)'},
+                verify=False,  # Disable SSL verification
+                timeout=30
+            )
+            
+            if response.status_code == 200:
+                print("[LOG] Successfully fetched RSS content with requests")
+                # Parse the fetched content with feedparser
+                feed = feedparser.parse(response.content)
+                return feed
+            else:
+                print(f"[ERROR] Requests fallback failed with status: {response.status_code}")
+                
+        except Exception as req_error:
+            print(f"[ERROR] Requests fallback exception: {req_error}")
+            
+        return None
+            
+    except Exception as e:
+        print(f"[ERROR] Exception while fetching feed: {e}")
+        return None
+
 def process_feed():
     """
     Main function to fetch, process, and post new articles from the RSS feed.
     
     Process flow:
     1. Load the timestamp of the last processed article
-    2. Fetch and parse the RSS feed
+    2. Fetch and parse the RSS feed with SSL handling
     3. Filter for new articles published after the last timestamp
     4. For each new article:
        - Extract content and metadata
@@ -141,13 +222,13 @@ def process_feed():
             
     print(f"[LOG] Checking for new articles since: {last_time.strftime('%Y-%m-%d %H:%M:%S UTC')}")
 
-    # Fetch and parse the RSS feed
+    # Fetch and parse the RSS feed with SSL handling
     print(f"[LOG] Fetching data from feed: {feed_url}")
-    feed = feedparser.parse(feed_url)
+    feed = fetch_feed_with_ssl_handling(feed_url)
     
     # Check if feed parsing encountered errors
-    if feed.bozo:
-        print(f"[ERROR] Failed to parse feed: {feed.bozo_exception}")
+    if feed is None or (hasattr(feed, 'bozo') and feed.bozo):
+        print("[ERROR] Failed to parse feed after all retry attempts")
         return
     
     print(f"[LOG] Feed successfully parsed. Found a total of {len(feed.entries)} articles.")
